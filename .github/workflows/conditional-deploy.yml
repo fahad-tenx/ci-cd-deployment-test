@@ -1,0 +1,229 @@
+name: Conditional Deployment to Netlify
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_target:
+        description: 'Which version to deploy'
+        required: true
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - admin
+          - user
+  push:
+    branches: 
+      - main
+      - "release-*"
+
+jobs:
+  determine-targets:
+    name: Determine Deployment Targets
+    runs-on: ubuntu-latest
+    outputs:
+      deploy_admin: ${{ steps.set-matrix.outputs.deploy_admin }}
+      deploy_user: ${{ steps.set-matrix.outputs.deploy_user }}
+      changed_files: ${{ steps.set-matrix.outputs.changed_files }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      
+      - id: set-matrix
+        name: Determine what to deploy
+        run: |
+          echo "Event: ${{ github.event_name }}"
+          
+          # For manual triggers, use the input
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            case "${{ github.event.inputs.deploy_target }}" in
+              "both")
+                echo "deploy_admin=true" >> $GITHUB_OUTPUT
+                echo "deploy_user=true" >> $GITHUB_OUTPUT
+                echo "changed_files=Manual deployment - both selected" >> $GITHUB_OUTPUT
+                ;;
+              "admin")
+                echo "deploy_admin=true" >> $GITHUB_OUTPUT
+                echo "deploy_user=false" >> $GITHUB_OUTPUT
+                echo "changed_files=Manual deployment - admin only" >> $GITHUB_OUTPUT
+                ;;
+              "user")
+                echo "deploy_admin=false" >> $GITHUB_OUTPUT
+                echo "deploy_user=true" >> $GITHUB_OUTPUT
+                echo "changed_files=Manual deployment - user only" >> $GITHUB_OUTPUT
+                ;;
+            esac
+          else
+            # For push events, check changed files
+            git diff --name-only HEAD^ HEAD > changed_files.txt
+            echo "Changed files:"
+            cat changed_files.txt
+            
+            # Initialize deployment flags
+            deploy_admin=false
+            deploy_user=false
+            
+            # Check for admin-specific changes
+            if grep -q -E "src/components/admin/|\.github/workflows/" changed_files.txt; then
+              deploy_admin=true
+              echo "Admin changes detected"
+            fi
+            
+            # Check for user-specific changes  
+            if grep -q -E "src/components/user/" changed_files.txt; then
+              deploy_user=true
+              echo "User changes detected"
+            fi
+            
+            # Check for shared changes (should trigger both deployments)
+            if grep -q -E "src/utils/|src/components/shared/|package\.json|src/App\.|src/index\.|public/" changed_files.txt; then
+              deploy_admin=true
+              deploy_user=true
+              echo "Shared changes detected - deploying both"
+            fi
+            
+            # If no specific patterns matched, deploy both (safe default)
+            if [[ "$deploy_admin" == "false" && "$deploy_user" == "false" ]]; then
+              deploy_admin=true
+              deploy_user=true
+              echo "No specific patterns matched - deploying both as safety measure"
+            fi
+            
+            echo "deploy_admin=$deploy_admin" >> $GITHUB_OUTPUT
+            echo "deploy_user=$deploy_user" >> $GITHUB_OUTPUT
+            echo "changed_files=$(cat changed_files.txt | tr '\n' ',')" >> $GITHUB_OUTPUT
+          fi
+
+  build-admin:
+    name: Build Admin Version
+    needs: determine-targets
+    if: needs.determine-targets.outputs.deploy_admin == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+      
+      - name: Install dependencies
+        run: npm ci
+      
+      - name: Build Admin Version
+        env:
+          REACT_APP_BUILD_TYPE: admin
+          REACT_APP_VERSION: ${{ github.ref_name }}
+          REACT_APP_GIT_SHA: ${{ github.sha }}
+          REACT_APP_API_URL: https://api-admin.example.com
+        run: npm run build:admin
+      
+      - name: Upload Admin Build Artifact
+        uses: actions/upload-artifact@v3
+        with:
+          name: admin-build
+          path: build/
+
+  build-user:
+    name: Build User Version  
+    needs: determine-targets
+    if: needs.determine-targets.outputs.deploy_user == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+      
+      - name: Install dependencies
+        run: npm ci
+      
+      - name: Build User Version
+        env:
+          REACT_APP_BUILD_TYPE: user
+          REACT_APP_VERSION: ${{ github.ref_name }}
+          REACT_APP_GIT_SHA: ${{ github.sha }}
+          REACT_APP_API_URL: https://api-user.example.com
+        run: npm run build:user
+      
+      - name: Upload User Build Artifact
+        uses: actions/upload-artifact@v3
+        with:
+          name: user-build
+          path: build/
+
+  deploy-admin:
+    name: Deploy Admin to Netlify
+    needs: [determine-targets, build-admin]
+    if: needs.determine-targets.outputs.deploy_admin == 'true'
+    runs-on: ubuntu-latest
+    environment: 
+      name: admin-production
+      url: https://admin-socket-demo.netlify.app
+    steps:
+      - name: Download Admin Build
+        uses: actions/download-artifact@v3
+        with:
+          name: admin-build
+          path: build/
+      
+      - name: Deploy to Netlify (Admin)
+        uses: nwtgck/actions-netlify@v2.0
+        with:
+          publish-dir: './build'
+          production-branch: main
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          deploy-message: "Admin Deploy - ${{ github.sha }} - Files: ${{ needs.determine-targets.outputs.changed_files }}"
+          enable-pull-request-comment: false
+          enable-commit-comment: true
+          overwrites-pull-request-comment: true
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN_ADMIN }}
+          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID_ADMIN }}
+
+  deploy-user:
+    name: Deploy User to Netlify
+    needs: [determine-targets, build-user]
+    if: needs.determine-targets.outputs.deploy_user == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: user-production  
+      url: https://user-socket-demo.netlify.app
+    steps:
+      - name: Download User Build
+        uses: actions/download-artifact@v3
+        with:
+          name: user-build
+          path: build/
+      
+      - name: Deploy to Netlify (User)
+        uses: nwtgck/actions-netlify@v2.0
+        with:
+          publish-dir: './build'
+          production-branch: main
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          deploy-message: "User Deploy - ${{ github.sha }} - Files: ${{ needs.determine-targets.outputs.changed_files }}"
+          enable-pull-request-comment: false
+          enable-commit-comment: true
+          overwrites-pull-request-comment: true
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN_USER }}
+          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID_USER }}
+
+  deployment-summary:
+    name: Deployment Summary
+    needs: [determine-targets, deploy-admin, deploy-user]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Summary
+        run: |
+          echo "## Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "- **Admin Deployed:** ${{ needs.determine-targets.outputs.deploy_admin }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **User Deployed:** ${{ needs.determine-targets.outputs.deploy_user }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Changed Files:** ${{ needs.determine-targets.outputs.changed_files }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Trigger:** ${{ github.event_name }}" >> $GITHUB_STEP_SUMMARY
